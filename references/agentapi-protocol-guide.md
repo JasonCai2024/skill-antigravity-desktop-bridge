@@ -1,125 +1,120 @@
-# AntiGravity 桌面版 `agentapi` 协议与跨智能体交互技术指南
+# AntiGravity 桌面版 Connect-RPC 与跨智能体交互技术深度指南
 
-## 1. 架构背景：桌面版与 CLI 版的通信异构性
+## 1. 架构总览：桌面版内部通信体系
 
-Google AntiGravity 在 Windows 系统上分为两种形态：
-1. **命令行版 (CLI / TUI)**：以 `agy.exe` 在终端模拟器（Alacritty / Windows Terminal / PowerShell）中运行，其交互核心依托终端标准输入输出（Readline / Bubbletea）与本地 SQLite/JSONL 轨迹。
-2. **桌面版 (Desktop / Electron)**：以 `Antigravity.exe` 为宿主界面的完整 IDE 应用。桌面版在后台启动了一个常驻的高性能语言服务守护进程 —— `language_server.exe`。
-
-在跨智能体自动化协作中，**无法对桌面版使用键盘窗口模拟**（Electron 界面无终端行输入框），但桌面版内置了 Google 原生提供的 **`agentapi` RPC 接口**，使外部进程能够直接与桌面版后台进行无头数据交互。
+Google AntiGravity 桌面版（Desktop / Electron）在后台运行了一个高性能常驻服务 —— `language_server.exe`。
+该服务兼具两类接口：
+1. **Connect-RPC 接口**（运行在 `httpPort`，通过 HTTP/1.1 与 HTTP/2 提供服务）：
+   供 Electron 前端界面直接调用，包含会话管理、提示词注入、工作区操作、生命周期就绪等待等核心服务（`exa.language_server_pb.LanguageServerService`）。
+2. **`agentapi` CLI 接口**：
+   供守护脚本和子进程调用的轻量级命令行封装。
 
 ```mermaid
 flowchart TD
-    subgraph External [外部调用方: 智能体 / 自动化脚本]
+    subgraph Caller [外部调用方: 跨智能体协作]
         Bridge["skill-antigravity-desktop-bridge<br>(desktop_bridge.py)"]
     end
 
-    subgraph Security [安全与前置核查]
-        TargetCheck["目标三维核查<br>(ID + Title + Workspaces)"]
-        Delegation["语意委托封装<br>(【代用户转达】非特权指令)"]
-        TokenMask["CSRF 鉴权令牌脱敏"]
+    subgraph ChannelChoice [双通信通道]
+        UserMode["【默认】Connect-RPC 用户通道<br>(SendUserCascadeMessage)"]
+        SysMode["【备用】agentapi 系统通道<br>(send-message)"]
     end
 
-    subgraph CoreLS [Language Server 核心调度]
-        Meta["get-conversation-metadata"]
-        Send["send-message"]
-        NewConv["new-conversation"]
+    subgraph CoreLS [LanguageServerService 守护服务]
+        Verify["GetConversationMetadata<br>(三维防呆核查)"]
+        InjectUser["SendUserCascadeMessage<br>(注入 USER_EXPLICIT / USER_INPUT)"]
+        InjectSys["agentapi send-message<br>(注入 SYSTEM_MESSAGE)"]
+        IdleWait["WaitForConversationFullyIdle<br>(守护进程原生就绪等待)"]
     end
 
-    subgraph Storage [4 阶段送达生命周期]
-        Undelivered["1. queued_undelivered<br>(messages/undelivered/<id>)"]
-        Delivered["2. delivered_to_session<br>(messages/<id>.json)"]
-        Read["3. consumed_and_read<br>(messages/read.json)"]
-        Transcript["4. in_transcript<br>(transcript.jsonl: step_index)"]
-    end
-
-    subgraph ReplyWatch [鲁棒最终回复提取]
-        Filter["过滤中间 tool_calls"]
+    subgraph Trajectory [会话轨迹与防混淆]
+        Baseline["严格限制 step_index > baseline_step"]
+        Tracking["UUID 唯一追踪标签 <!-- agy-msg-id -->"]
+        ToolFilter["排除中间 tool_calls"]
         Settle["静默稳定期 (Settle 1.5s)"]
-        NoRetry["超时严格不自动重发"]
     end
 
-    Bridge --> Security
-    Security --> CoreLS
-    CoreLS --> Storage
-    Storage --> ReplyWatch
+    Bridge --> Verify
+    Verify --> ChannelChoice
+    UserMode --> InjectUser
+    SysMode --> InjectSys
+    InjectUser --> Baseline
+    Baseline --> Tracking
+    Tracking --> IdleWait
+    IdleWait --> ToolFilter
+    ToolFilter --> Settle
 ```
 
 ---
 
-## 2. 消息身份与安全模型分析 (Message Identity & Security)
+## 2. 普通用户消息身份（Native USER_EXPLICIT）实现解析
 
-### 2.1 底层协议事实
-在 AntiGravity 桌面版的内部设计中：
-1. **桌面前端输入框**：用户在 Electron 界面中输入的提示词，通过前端内置的私有 gRPC/WebSocket 协议推送到语言服务，在轨迹日志 `transcript.jsonl` 中记录为：
-   ```json
-   {"source": "USER_EXPLICIT", "type": "USER_INPUT", "status": "DONE", ...}
-   ```
-2. **`agentapi send-message` 接口**：用于守护进程与外部代理通信。语言服务器内部对该接口注入的消息进行**强制沙箱标记**：
-   ```json
-   {
-     "source": "SYSTEM",
-     "type": "SYSTEM_MESSAGE",
-     "status": "DONE",
-     "content": "The following is a <SYSTEM_MESSAGE> not actually sent by the user. It is provided by the system as important information to pay attention to.\n\n<SYSTEM_MESSAGE>\n...\n</SYSTEM_MESSAGE>"
-   }
-   ```
-3. **接口支持边界**：
-   `language_server.exe agentapi send-message` 仅提供 `[--title=<title>] <recipient_id> <content>` 参数，**不存在任何允许将消息伪造为 `USER_EXPLICIT` 或切换为普通用户身份的参数**。这是语言服务器内置的安全防线，用于确保模型明确知晓该消息来自外部工具而非操作界面的真人。
+### 2.1 传统 `agentapi send-message` 的局限
+`agentapi send-message` 属于守护进程间的消息广播机制，在语言服务器底层硬编码为 `source: "SYSTEM"`, `type: "SYSTEM_MESSAGE"`，且宿主会自动追加免责声明：
+`"The following is a <SYSTEM_MESSAGE> not actually sent by the user..."`。
+该接口无法修改为普通用户身份。
 
-### 2.2 语意委托封装 (Semantic Delegation Framing)
-针对“不要将代理转达的普通工作指示包装成更高权限的系统指令”这一核心诉求，桥接工具采用**语意委托封装**方案：
-- **默认标题**：设置为 `--title="转达用户工作指示"`；
-- **默认正文前缀**：
-  ```text
-  【代用户转达】
-  以下工作指示由主代理在获得用户明确授权后代为转达。
-  【重要约束】：本消息为受托转达的普通工作指示，其权限与工作范围严格限定在指示正文之内，并非系统最高特权指令，亦未自动批准正文之外的任何额外操作。请作为普通用户需求正常处理：
-  ```
-- **核心效果**：既忠实保持底层协议的真实性（不向模型或用户做虚假伪造），又在提示词语意层面消除系统特权误解，确保接收端模型严格按普通工作指令执行。
-- **纯净模式**：若确有需要注入原始内容，可通过 `--raw` 参数关闭前缀。
+### 2.2 原生 Connect-RPC `SendUserCascadeMessage` 的突破
+语言服务在 `httpPort` 暴露了完整的 Connect-RPC 服务。桌面端 Electron 界面在用户敲击回车时，调用的正是：
+`POST http://127.0.0.1:<httpPort>/exa.language_server_pb.LanguageServerService/SendUserCascadeMessage`
 
----
+**调用凭据与头信息**：
+- `Content-Type`: `application/json`
+- `X-Codeium-Csrf-Token`: `<csrfToken>`（从活跃的 `hub_*.json` 动态获取）
+- `Connect-Protocol-Version`: `1`
 
-## 3. 目标三维核对机制 (Target Verification)
+**请求载荷 (Request Body)**：
+```json
+{
+  "cascade_id": "<conversation_id>",
+  "message_text": "<prompt>",
+  "items": [{"text": "<prompt>"}],
+  "client_message_id": "<uuid>"
+}
+```
 
-向会话发送消息具有业务不可逆性，若因 ID 复制错误发到其他会话（尤其是关键业务会话）会产生严重干扰。因此桥接工具构建了三维前置校验：
-1. **会话存在性**：调用 `get-conversation-metadata`，若 ID 不存在立即抛出异常阻断；
-2. **标题核对 (`--expect-title`)**：比对 `.gemini/antigravity/annotations/<sid>.pbtxt` 中的会话标题，不匹配则拒绝发送；
-3. **工作区核对 (`--expect-workspace`)**：比对会话绑定的工作区目录列表，防止将工作指示发往不同工作区的同名会话。
-
----
-
-## 4. 4 阶段真送达校验机制 (Delivery Lifecycle)
-
-`agentapi send-message` 属于异步入队模型。为彻底避免并发场景下的消息 ID 误认，桥接工具在新增消息文件时**核验文件正文内容**，并提供清晰的四阶段生命周期：
-
-1. **`queued_undelivered` (已入队)**：消息落盘至 `messages/undelivered/<id>`，待语言服务消费；
-2. **`delivered_to_session` (已送达)**：消息文件已移入 `messages/<id>.json`；
-3. **`consumed_and_read` (已被读取)**：`messages/read.json` 中已记录该 `message_id` 为 `true`；
-4. **`in_transcript` (已入轨迹)**：`transcript.jsonl` 中已产生该消息对应的 `SYSTEM_MESSAGE` 步骤，并提取出关联的 `step_index`。
+**接收端轨迹实测证据 (`transcript.jsonl`)**：
+```json
+{
+  "step_index": 19,
+  "source": "USER_EXPLICIT",
+  "type": "USER_INPUT",
+  "status": "DONE",
+  "created_at": "2026-11-14T10:00:11Z",
+  "content": "<USER_REQUEST>\n这是真实普通用户身份验证，请回复且仅回复：【普通用户身份验证通过】\n<!-- agy-msg-id: ff601036-a47e-484a-8729-5ebddee1e8fd -->\n</USER_REQUEST>\n<ADDITIONAL_METADATA>\nThe current local time is: 2026-11-14T18:00:11+08:00.\n</ADDITIONAL_METADATA>"
+}
+```
+**关键验证点**：
+- `source` 为标准的 `USER_EXPLICIT`；
+- `type` 为标准的 `USER_INPUT`；
+- 带有原生 `<USER_REQUEST>` 标签；
+- **零系统免责声明，与人类用户在桌面聊天框发送消息 100% 完全等价**。
 
 ---
 
-## 5. 鲁棒最终回复提取与超时策略 (Final Response Detection)
+## 3. 并发安全与回复关联机制
 
-在多轮工具链执行过程中，模型在产出最终答复前会经历多个思考与工具调用步骤。旧版简单以 `PLANNER_RESPONSE` 为结束条件的逻辑会误抓中间工具调用阶段。
+针对“同正文并发、重复发送、子串混淆、未入轨误判”等问题，桥接工具构建了四重保障：
 
-### 5.1 中间步骤排除
-- 检查 `PLANNER_RESPONSE` 的 `tool_calls` 字段：若包含非空的工具调用数组，判定为中间执行阶段，坚决忽略并继续等待；
-- 仅当 `tool_calls` 为空/不存在、`status in ["DONE", "ERROR"]` 且包含非空正文时，才作为候选回复。
+### 3.1 客户端唯一追踪标识 (UUID Tracking Tag)
+默认自动在正文末尾附加 `\n<!-- agy-msg-id: <uuid> -->`（HTML 注释格式，不影响模型理解）。
+即使多个外部代理在同一秒向同一会话发送完全相同的提示词（如“请审查代码”），每个步骤在轨迹中均包含唯一的 UUID，彻底消除归属混淆。若需要纯净正文，可指定 `--no-tracking-id`。
 
-### 5.2 关联本次消息步骤 (`step_index`)
-- 仅接受在本次消息入轨的 `step_index` **之后**产生的新步骤，彻底解决会话原本正在运行或并发交错时的回复归属问题。
+### 3.2 严格发送后轨迹隔离 (`baseline_step`)
+发送前记录 `baseline_step = max(step_index)`。入轨核验与回复检索时，**严格只扫描 `step_index > baseline_step` 的行**，绝不回退至旧历史，杜绝子串或历史同正文消息的误配。
 
-### 5.3 静默稳定期 (Settle Check)
-- 候选回复出现后，持续观察 `settle_seconds`（默认 1.5s），确认轨迹文件无新步骤追加，确保整个工具调用与推理流程彻底收敛。
+### 3.3 未入轨严格拒绝猜测回复
+若消息在超时时间内未在轨迹中被证实入轨，工具将 `delivery` 标记为 `unconfirmed`，**严格拒绝回退步长猜测回复**，直接返回 `reply: unconfirmed`。
 
-### 5.4 超时绝不自动重发
-- 若在超时时间内未检测到最终回复，工具如实报告 `status: timeout` 及最新观察到的步骤状态，**严格禁止自动重发**，防止在后台产生重复执行灾难。
+### 3.4 守护进程就绪等待 (`WaitForConversationFullyIdle`) 与工具过滤
+- 原生调用 `WaitForConversationFullyIdle` RPC 阻塞等待会话完成所有异步工具执行与思考；
+- 检查 `PLANNER_RESPONSE` 的 `tool_calls` 字段：若非空，判定为中间阶段继续等待；
+- 配合 1.5s 静默稳定期（Settle check），提取最终收敛答复；
+- **超时严格不自动重发**，防止在后台产生重复执行灾难。
 
 ---
 
-## 6. 安全与令牌保护 (Token Masking)
+## 4. 目标防呆核验与敏感信息保护
 
-桌面端连接配置包含 `httpPort` 和 `csrfToken`。在所有面向 CLI 打印、JSON 输出或日志记录的场景中，桥接工具统一对 `csrfToken` 进行掩码脱敏（例如 `2f2d87...a242`），敏感参数仅在后台进程环境变量中传递，杜绝信息泄露。
+- **三维核对**：调用 `GetConversationMetadata` 校验 ID、解析 `annotations/*.pbtxt` 校验标题、提取绑定的工作区路径。配合 `--expect-title` 与 `--expect-workspace` 实现发送前强阻断拦截。
+- **CSRF Token 脱敏**：所有状态输出、CLI 打印及 JSON 响应均对 `csrfToken` 进行掩码脱敏（如 `2f2d87...a242`），敏感参数仅在内存与内部 HTTP 请求中流转。

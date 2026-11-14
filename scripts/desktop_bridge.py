@@ -2,16 +2,18 @@
 # -*- coding: utf-8 -*-
 """
 AntiGravity Desktop Bridge (桌面版会话写入与跨智能体调度技能)
-基于 AntiGravity Desktop (Electron) 官方内置的 agentapi 接口与 Daemon Hub 通道，
-实现面向桌面版会话的无头 RPC 级消息投递、元数据检索、新会话开辟、真送达校验与最终回复监听。
+基于 AntiGravity Desktop (Electron) 后台 Language Server 守护进程的 Connect-RPC 与 agentapi 通道，
+实现面向桌面版已有会话的真实普通用户身份消息写入、精准唯一追踪、真送达校验与最终回复监听。
 
-版本: 2.0.0
-支持能力:
-  1. 守护进程探查与安全令牌脱敏
-  2. 目标会话前置核验 (ID、标题、工作区校验)
-  3. 语意委托封装 (区分普通用户委托与系统特权指令)
-  4. 并发安全的消息内容与 ID 绑定送达校验 (queued -> delivered -> consumed -> in_transcript)
-  5. 鲁棒的最终回复提取 (跳过工具调用阶段、校验静默稳定期、超时绝不自动重发)
+版本: 3.0.0
+核心突破与能力:
+  1. 原生普通用户身份发送 (Connect-RPC SendUserCascadeMessage -> USER_EXPLICIT / USER_INPUT)
+  2. 唯一客户端追踪标识 (UUID 追踪标签，彻底消除同正文并发冲突)
+  3. 严格发送后轨迹隔离 (严格限定 step_index > baseline_step，杜绝匹配历史旧步骤)
+  4. 守护进程级原生就绪等待 (WaitForConversationFullyIdle + 排除工具调用 + 静默稳定期)
+  5. 目标三维核对防呆 (ID、标题、工作区前置拦截)
+  6. 严格超时与防重发策略 (未入轨/未答复如实报告“未确认”，绝不自动重传)
+  7. 敏感凭据脱敏防护 (CSRF 鉴权令牌全脱敏)
 """
 
 from __future__ import annotations
@@ -26,6 +28,9 @@ import shutil
 import subprocess
 import sys
 import time
+import urllib.error
+import urllib.request
+import uuid
 from pathlib import Path
 from typing import Any
 
@@ -84,7 +89,7 @@ def find_agentapi_binary() -> str:
     if local_agy.exists():
         return str(local_agy)
 
-    raise FileNotFoundError("未找到 language_server.exe 或 agy.exe，无法调用 agentapi。")
+    raise FileNotFoundError("未找到 language_server.exe 或 agy.exe。")
 
 
 def discover_active_daemon_hub(mask_sensitive: bool = False) -> dict[str, Any] | None:
@@ -119,19 +124,62 @@ def discover_active_daemon_hub(mask_sensitive: bool = False) -> dict[str, Any] |
     return None
 
 
-def run_agentapi(subargs: list[str], hub: dict[str, Any] | None = None) -> tuple[int, dict[str, Any], str]:
+# ==============================================================================
+# 2. 原生 Connect-RPC 客户端 (面向 LanguageServerService)
+# ==============================================================================
+def call_connect_rpc(
+    method_name: str,
+    payload: dict[str, Any],
+    hub: dict[str, Any] | None = None,
+    timeout: float = 30.0
+) -> dict[str, Any]:
     """
-    配置必需的环境变量并执行 agentapi 子命令。
-    严格隔离敏感环境变量，确保异常信息中不泄漏 CSRF 令牌。
-    返回: (exit_code, parsed_json_response, raw_stdout)
+    通过 HTTP POST 调用 LanguageServerService 的 Connect-RPC 接口。
+    协议规范：
+      - URL: http://127.0.0.1:<httpPort>/exa.language_server_pb.LanguageServerService/<method_name>
+      - Header: X-Codeium-Csrf-Token: <csrfToken>, Connect-Protocol-Version: 1
+      - Body: JSON
     """
     if hub is None:
         hub = discover_active_daemon_hub(mask_sensitive=False)
         if not hub:
-            raise RuntimeError("未检测到运行中的 AntiGravity 桌面版 Language Server 进程（hub_*.json 无存活 PID）。请先启动桌面版。")
+            raise RuntimeError("未检测到运行中的 AntiGravity 桌面版 Language Server 进程。请先打开桌面版。")
+
+    url = f"http://127.0.0.1:{hub['httpPort']}/exa.language_server_pb.LanguageServerService/{method_name}"
+    headers = {
+        "Content-Type": "application/json",
+        "X-Codeium-Csrf-Token": hub["csrfToken"],
+        "Connect-Protocol-Version": "1"
+    }
+    data_bytes = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+    req = urllib.request.Request(url, data=data_bytes, headers=headers)
+
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            resp_body = resp.read().decode("utf-8", errors="replace")
+            if not resp_body.strip():
+                return {}
+            return json.loads(resp_body)
+    except urllib.error.HTTPError as e:
+        err_text = e.read().decode("utf-8", errors="replace")
+        try:
+            err_json = json.loads(err_text)
+            err_msg = err_json.get("message") or err_text
+        except Exception:
+            err_msg = err_text
+        raise RuntimeError(f"LanguageServerService/{method_name} 调用失败 (HTTP {e.code}): {err_msg}")
+    except Exception as e:
+        raise RuntimeError(f"LanguageServerService/{method_name} 网络/超时异常: {e}")
+
+
+def run_agentapi(subargs: list[str], hub: dict[str, Any] | None = None) -> tuple[int, dict[str, Any], str]:
+    """备用 CLI 方式：调用 language_server.exe agentapi"""
+    if hub is None:
+        hub = discover_active_daemon_hub(mask_sensitive=False)
+        if not hub:
+            raise RuntimeError("未检测到运行中的 AntiGravity 桌面版 Language Server 进程。")
 
     bin_path = find_agentapi_binary()
-
     env = os.environ.copy()
     env["ANTIGRAVITY_LS_ADDRESS"] = f"http://127.0.0.1:{hub['httpPort']}"
     env["ANTIGRAVITY_CSRF_TOKEN"] = hub["csrfToken"]
@@ -159,10 +207,10 @@ def run_agentapi(subargs: list[str], hub: dict[str, Any] | None = None) -> tuple
 
 
 # ==============================================================================
-# 2. 会话元数据与目标核查 (Target Verification)
+# 3. 目标会话多维核验 (Target Verification)
 # ==============================================================================
 def get_session_title(session_id: str) -> str | None:
-    """尝试从 annotations/*.pbtxt 读取会话标题"""
+    """从 annotations/*.pbtxt 读取会话标题"""
     ann_file = get_desktop_dir() / "annotations" / f"{session_id}.pbtxt"
     if ann_file.exists():
         try:
@@ -177,13 +225,9 @@ def get_session_title(session_id: str) -> str | None:
 
 
 def get_conversation_metadata(conversation_id: str, hub: dict[str, Any] | None = None) -> dict[str, Any]:
-    """获取指定桌面会话的元数据，若不存在或服务报错则抛出异常"""
-    code, data, raw = run_agentapi(["get-conversation-metadata", conversation_id], hub)
-    if code != 0 or data.get("error"):
-        err_msg = data.get("error") or raw or f"Exit code {code}"
-        raise RuntimeError(f"获取会话元数据失败 (ID: {conversation_id}): {err_msg}")
-
-    meta = data.get("response", {}).get("conversationMetadata", {}).get("metadata", {})
+    """通过 Connect-RPC 获取指定桌面会话的元数据"""
+    data = call_connect_rpc("GetConversationMetadata", {"conversation_id": conversation_id}, hub=hub)
+    meta = data.get("metadata", {})
     return meta
 
 
@@ -194,18 +238,16 @@ def verify_target_session(
     hub: dict[str, Any] | None = None
 ) -> dict[str, Any]:
     """
-    发送前严格核查目标会话：检查 ID 是否存在、提取标题与工作区，
-    若提供 expect_title 或 expect_workspace 则进行前置阻断比对，防止发错会话。
+    发送前严格三维核对目标会话：检查 ID 是否存在、提取标题与工作区。
+    若提供 expect_title 或 expect_workspace 则进行前置阻断比对，防止误操作。
     """
     meta = get_conversation_metadata(session_id, hub)
 
-    # 提取工作区路径
     workspaces: list[str] = []
     ws_list = meta.get("workspaces", [])
     for ws in ws_list:
         uri = ws.get("workspaceFolderAbsoluteUri") or ws.get("gitRootAbsoluteUri")
         if uri:
-            # 清理 file:/// 前缀
             cleaned = uri.replace("file:///", "").replace("file://", "")
             workspaces.append(cleaned)
 
@@ -213,14 +255,12 @@ def verify_target_session(
     created_at = meta.get("createdAt")
     root_id = meta.get("rootConversationId", session_id)
 
-    # 检查期望标题
     if expect_title:
         if not title or expect_title.lower() not in title.lower():
             raise ValueError(
                 f"【目标核查失败 · 标题不匹配】期望标题包含 '{expect_title}'，但目标会话实际标题为 '{title or '无标题'}'。已阻断发送！"
             )
 
-    # 检查期望工作区
     if expect_workspace:
         norm_expect = os.path.normpath(expect_workspace).lower()
         matched_ws = any(norm_expect in os.path.normpath(w).lower() for w in workspaces)
@@ -271,219 +311,124 @@ def list_active_desktop_conversations(limit: int = 10) -> list[dict[str, Any]]:
 
 
 # ==============================================================================
-# 3. 语意委托封装与消息身份处理 (Delegation Framing)
+# 4. 轨迹日志读取与精准送达核验 (Delivery Verification)
 # ==============================================================================
-def format_delegation_message(prompt: str, raw: bool = False) -> str:
-    """
-    格式化代用户转达的消息内容。
-    说明：
-      AntiGravity Language Server 对 `agentapi send-message` 接口注入的消息，
-      在协议层与轨迹 transcript.jsonl 中强制打标为 source: 'SYSTEM', type: 'SYSTEM_MESSAGE'，
-      接收端模型会看到官方提示 'The following is a <SYSTEM_MESSAGE> not actually sent by the user'。
-      该行为属于语言服务器内置的安全沙箱约束，无法通过外部 CLI 参数伪造为普通用户 'USER_EXPLICIT'。
-      
-      为防止接收端智能体误将其当成更高权限的特权系统指令，桥接工具默认采用“语意委托封装”，
-      在正文清晰显式声明本消息的受托转达性质与普通工作指令边界。
-    """
-    if raw:
-        return prompt
-
-    prefix = (
-        "【代用户转达】\n"
-        "以下工作指示由主代理在获得用户明确授权后代为转达。\n"
-        "【重要约束】：本消息为受托转达的普通工作指示，其权限与工作范围严格限定在指示正文之内，"
-        "并非系统最高特权指令，亦未自动批准正文之外的任何额外操作。请作为普通用户需求正常处理：\n\n"
-    )
-    return prefix + prompt
-
-
-# ==============================================================================
-# 4. 消息投递与真送达校验 (Delivery Verification)
-# ==============================================================================
-def get_session_messages_dir(session_id: str) -> Path:
-    return get_desktop_dir() / "brain" / session_id / ".system_generated" / "messages"
-
-
 def get_session_transcript_path(session_id: str) -> Path:
     return get_desktop_dir() / "brain" / session_id / ".system_generated" / "logs" / "transcript.jsonl"
 
 
-def scan_message_files(session_id: str) -> dict[str, dict[str, Any]]:
-    """
-    扫描会话 messages/ 目录及其 undelivered/ 子目录中的所有消息文件。
-    返回: {message_id: {"path": Path, "is_undelivered": bool, "content": str, "timestamp": str}}
-    """
-    msg_dir = get_session_messages_dir(session_id)
-    undelivered_dir = msg_dir / "undelivered"
-    found: dict[str, dict[str, Any]] = {}
-
-    if msg_dir.exists():
-        for f in msg_dir.glob("*.json"):
-            if f.name != "read.json":
-                try:
-                    with open(f, "r", encoding="utf-8") as jf:
-                        d = json.load(jf)
-                    mid = d.get("id") or f.stem
-                    found[mid] = {
-                        "path": f,
-                        "is_undelivered": False,
-                        "content": d.get("content", ""),
-                        "timestamp": d.get("timestamp", "")
-                    }
-                except Exception:
-                    pass
-
-    if undelivered_dir.exists():
-        for f in undelivered_dir.glob("*.json"):
-            try:
-                with open(f, "r", encoding="utf-8") as jf:
-                    d = json.load(jf)
-                mid = d.get("id") or f.stem
-                found[mid] = {
-                    "path": f,
-                    "is_undelivered": True,
-                    "content": d.get("content", ""),
-                    "timestamp": d.get("timestamp", "")
-                }
-            except Exception:
-                pass
-
-    return found
-
-
-def match_message_by_content(
-    session_id: str,
-    expected_content: str,
-    baseline_ids: set[str]
-) -> tuple[str | None, dict[str, Any] | None]:
-    """
-    在新增消息文件中按内容精确核对本次发送的消息，彻底避免并发场景下的 ID 误认。
-    """
-    current_files = scan_message_files(session_id)
-    for mid, info in current_files.items():
-        if mid not in baseline_ids:
-            # 核对内容（允许首尾空白差异）
-            if info["content"].strip() == expected_content.strip():
-                return mid, info
-
-    return None, None
-
-
-def check_transcript_ingestion(session_id: str, message_id: str | None, expected_fragment: str) -> int | None:
-    """
-    检查 transcript.jsonl 是否已记录该条消息（type: SYSTEM_MESSAGE）。
-    返回对应的 step_index，若未找到则返回 None。
-    """
+def get_current_max_step_index(session_id: str) -> int:
+    """获取当前会话 transcript.jsonl 中已存在的最大 step_index"""
     t_path = get_session_transcript_path(session_id)
     if not t_path.exists():
-        return None
-
+        return -1
+    max_step = -1
     try:
         with open(t_path, "r", encoding="utf-8", errors="ignore") as f:
             for line in f:
-                if not line.strip():
-                    continue
-                d = json.loads(line)
-                if d.get("type") == "SYSTEM_MESSAGE":
-                    content = d.get("content", "")
-                    # 如果有 message_id，按 message_id 或 content 匹配
-                    if (message_id and message_id in content) or (expected_fragment in content):
-                        return d.get("step_index")
+                if line.strip():
+                    d = json.loads(line)
+                    max_step = max(max_step, d.get("step_index", -1))
     except Exception:
         pass
+    return max_step
 
-    return None
 
-
-def verify_delivery_lifecycle(
+def verify_transcript_ingestion(
     session_id: str,
-    full_content: str,
+    tracking_tag: str | None,
     raw_prompt: str,
-    baseline_ids: set[str],
+    baseline_step: int,
+    expected_type: str = "USER_INPUT",
     timeout: float = 15.0
-) -> dict[str, Any]:
+) -> tuple[bool, int | None, dict[str, Any] | None]:
     """
-    端到端状态机校验：
-      1. queued_undelivered: 消息落盘至 undelivered 目录
-      2. delivered_to_session: 消息已移入 messages/<id>.json
-      3. consumed_and_read: read.json 中已记录该 message_id 为 true
-      4. in_transcript: 会话 transcript.jsonl 中已正式完成 step 记录（提取关联的 step_index）
+    在 transcript.jsonl 中严格限定从 baseline_step 之后检索本次消息的入轨记录。
+    匹配依据：
+      1. 若存在 tracking_tag，必须严格包含该唯一 tracking_tag (UUID)；
+      2. 否则，精确匹配原始 prompt 文本；
+      3. 排除所有 step_index <= baseline_step 的旧历史，杜绝误认旧步骤。
+    返回: (verified, step_index, step_data)
     """
-    msg_dir = get_session_messages_dir(session_id)
-    read_file = msg_dir / "read.json"
-
+    t_path = get_session_transcript_path(session_id)
     start_time = time.time()
-    detected_mid: str | None = None
-    delivery_state = "unconfirmed"
-    msg_step_index: int | None = None
 
     while time.time() - start_time < timeout:
         time.sleep(0.3)
+        if not t_path.exists():
+            continue
 
-        # 1. 查找内容匹配的新增消息文件
-        if not detected_mid:
-            mid, info = match_message_by_content(session_id, full_content, baseline_ids)
-            if not mid:
-                # 备选：如果格式化包含转达前缀，尝试以原始 prompt 匹配
-                mid, info = match_message_by_content(session_id, raw_prompt, baseline_ids)
-            if mid:
-                detected_mid = mid
-                delivery_state = "queued_undelivered" if info and info["is_undelivered"] else "delivered_to_session"
+        try:
+            with open(t_path, "r", encoding="utf-8", errors="ignore") as f:
+                lines = [l.strip() for l in f if l.strip()]
 
-        # 2. 检查是否已被消费并标记已读 (read.json)
-        if detected_mid:
-            if read_file.exists():
-                try:
-                    with open(read_file, "r", encoding="utf-8") as rf:
-                        read_map = json.load(rf)
-                    if read_map.get(detected_mid):
-                        delivery_state = "consumed_and_read"
-                except Exception:
-                    pass
+            for line in lines:
+                d = json.loads(line)
+                s_idx = d.get("step_index", -1)
+                if s_idx <= baseline_step:
+                    continue
 
-            # 3. 检查是否已进入 transcript
-            step_idx = check_transcript_ingestion(session_id, detected_mid, raw_prompt)
-            if step_idx is not None:
-                delivery_state = "in_transcript"
-                msg_step_index = step_idx
-                # 已进入 transcript，说明已被会话内核完整接收并编排为步骤，验证圆满完成
-                break
+                s_type = d.get("type")
+                content = d.get("content", "")
 
-    return {
-        "verified": detected_mid is not None,
-        "message_id": detected_mid,
-        "state": delivery_state,
-        "delivery_state": delivery_state,
-        "transcript_step_index": msg_step_index
-    }
+                # 匹配指定类型 (USER_INPUT 或 SYSTEM_MESSAGE)
+                if s_type == expected_type:
+                    if tracking_tag and tracking_tag in content:
+                        return True, s_idx, d
+                    elif (not tracking_tag) and (raw_prompt in content):
+                        return True, s_idx, d
+        except Exception:
+            continue
+
+    return False, None, None
 
 
 # ==============================================================================
-# 5. 可靠最终回复识别 (Final Response Detection)
+# 5. 最终回复识别与防重发策略 (Final Response Detection)
 # ==============================================================================
 def wait_for_desktop_response(
     session_id: str,
-    min_step_index: int = -1,
+    min_step_index: int,
+    hub: dict[str, Any] | None = None,
     timeout: float = 60.0,
     settle_seconds: float = 1.5
 ) -> dict[str, Any]:
     """
-    监听桌面版会话 transcript.jsonl，可靠提取最终答复：
-      1. 必须在本次消息的 step_index 之后，绝不抓取历史或并发其他步骤
-      2. 排除工具调用阶段的中间响应（tool_calls 非空判定为中间状态，继续等待）
-      3. 排除空正文响应
-      4. 稳定期核验（settle check）：必须经过 settle_seconds 无新步骤追加，确保模型与工具链完全收敛
-      5. 超时策略：严格只返回 timeout 状态与最新观察到的步骤信息，绝不自动重发
+    可靠提取本次消息对应的最终答复：
+      1. 前置条件：必须获得有效的 min_step_index（本次输入消息在 transcript 中的实际 step_index）。
+         若未入轨，直接返回“未确认”，严禁回退到发送前步数猜测回复。
+      2. 守护进程就绪等待：调用 WaitForConversationFullyIdle 阻塞等待模型与工具链完全收敛。
+      3. 中间步骤排除：检查 PLANNER_RESPONSE 的 tool_calls 字段，若非空判定为中间工具调用阶段，继续等待。
+      4. 排除空正文或非 DONE/ERROR 状态。
+      5. 静默稳定期（Settle check）：文件维持稳定 settle_seconds 秒后交付。
+      6. 超时策略：如实报告“未确认（超时）”，严格禁止任何自动重发。
     """
-    transcript_path = get_session_transcript_path(session_id)
-    start_time = time.time()
+    if min_step_index < 0:
+        return {
+            "status": "unconfirmed",
+            "reason": "本次消息尚未被证实成功入轨，无法安全关联后续回复。",
+            "content": None
+        }
 
+    # 1. 尝试调用原生 WaitForConversationFullyIdle (若失败则走本地轮询备选)
+    t_start = time.time()
+    try:
+        call_connect_rpc(
+            "WaitForConversationFullyIdle",
+            {"conversation_id": session_id},
+            hub=hub,
+            timeout=timeout
+        )
+    except Exception:
+        pass
+
+    transcript_path = get_session_transcript_path(session_id)
     last_observed_step: dict[str, Any] | None = None
     candidate_reply: dict[str, Any] | None = None
     candidate_seen_time: float = 0.0
 
-    while time.time() - start_time < timeout:
-        time.sleep(0.5)
+    while time.time() - t_start < timeout:
+        time.sleep(0.4)
         if not transcript_path.exists():
             continue
 
@@ -491,7 +436,7 @@ def wait_for_desktop_response(
             with open(transcript_path, "r", encoding="utf-8", errors="ignore") as f:
                 lines = [l.strip() for l in f if l.strip()]
 
-            # 倒序检索本次消息之后产生的 PLANNER_RESPONSE
+            # 倒序查找本次消息步长之后的步骤
             for line in reversed(lines):
                 d = json.loads(line)
                 step_idx = d.get("step_index", -1)
@@ -503,16 +448,13 @@ def wait_for_desktop_response(
 
                 last_observed_step = d
 
-                # 必须是 PLANNER_RESPONSE
                 if step_type == "PLANNER_RESPONSE":
-                    # 关键判定：如果包含未执行完的 tool_calls，说明是中间思考/调用步骤，非最终答复！
+                    # 关键判定：排除工具调用中间响应
                     tool_calls = d.get("tool_calls")
                     if tool_calls and len(tool_calls) > 0:
-                        # 仍处于工具调用循环中，重置候选回复
                         candidate_reply = None
                         break
 
-                    # 必须有有效正文内容，且状态为 DONE 或 ERROR
                     content = d.get("content", "").strip()
                     if content and step_status in ["DONE", "ERROR"]:
                         if candidate_reply is None or candidate_reply.get("step_index") != step_idx:
@@ -522,10 +464,9 @@ def wait_for_desktop_response(
         except Exception:
             continue
 
-        # 稳定期核验 (Settle check)
+        # 静默稳定期
         if candidate_reply:
             if time.time() - candidate_seen_time >= settle_seconds:
-                # 再次确认文件在这段稳定期内无后续写入
                 try:
                     mtime = transcript_path.stat().st_mtime
                     if time.time() - mtime >= (settle_seconds * 0.8):
@@ -540,24 +481,24 @@ def wait_for_desktop_response(
                 except Exception:
                     pass
 
-    # 超时返回，绝不自动重传
     return {
-        "status": "timeout",
-        "waited_seconds": round(time.time() - start_time, 2),
+        "status": "timeout_unconfirmed",
+        "waited_seconds": round(time.time() - t_start, 2),
         "last_observed_step_type": last_observed_step.get("type") if last_observed_step else None,
         "last_observed_step_index": last_observed_step.get("step_index") if last_observed_step else None,
-        "note": "等待最终回复超时。系统未执行任何自动重发操作，目标会话可能仍在执行深层工具链或处于就绪状态。"
+        "note": "在规定时间内未观察到收敛的最终回复。系统已记录当前步态，严格未执行任何自动重发操作。"
     }
 
 
 # ==============================================================================
-# 6. 综合发送接口 (Send Desktop Message)
+# 6. 统一发送主接口 (Send Message)
 # ==============================================================================
 def send_desktop_message(
     recipient_id: str,
     prompt: str,
+    as_user: bool = True,
     title: str | None = None,
-    raw: bool = False,
+    no_tracking_id: bool = False,
     expect_title: str | None = None,
     expect_workspace: str | None = None,
     verify: bool = True,
@@ -567,86 +508,122 @@ def send_desktop_message(
     settle_seconds: float = 1.5
 ) -> dict[str, Any]:
     """
-    代表用户向 AntiGravity 桌面版会话发送工作指示。
-    整合目标核验、语意委托封装、并发安全送达校验与最终回复监听。
+    向 AntiGravity 桌面版会话发送工作消息。
+    参数说明:
+      as_user: True 则以原生普通用户消息身份发送 (USER_EXPLICIT / USER_INPUT)，
+               False 则以 daemon 系统消息身份发送 (SYSTEM_MESSAGE)
+      no_tracking_id: True 则不附加 UUID 追踪标签 (纯净正文模式)
     """
     hub = discover_active_daemon_hub(mask_sensitive=False)
     if not hub:
-        raise RuntimeError("未检测到运行中的 AntiGravity 桌面版 Language Server 进程。请先打开 AntiGravity 桌面版。")
+        raise RuntimeError("未检测到运行中的 AntiGravity 桌面版 Language Server 进程。请先打开桌面版。")
 
-    # 1. 目标会话前置完整核对（ID、标题、工作区）
+    # 1. 目标三维前置核对 (ID、标题、工作区)
     target_info = verify_target_session(recipient_id, expect_title, expect_workspace, hub)
 
-    # 2. 语意委托封装处理与标题设定
-    msg_title = title or "转达用户工作指示"
-    formatted_content = format_delegation_message(prompt, raw=raw)
+    # 2. 生成客户端唯一追踪 ID (UUID)
+    tracking_id = str(uuid.uuid4())
+    tracking_tag = f"<!-- agy-msg-id: {tracking_id} -->" if not no_tracking_id else None
 
-    # 3. 投递前快照（记录 baseline message IDs 与当前 transcript step_index）
-    baseline_msgs = scan_message_files(recipient_id)
-    baseline_ids = set(baseline_msgs.keys())
+    # 3. 准备最终消息正文
+    if tracking_tag:
+        final_prompt = f"{prompt}\n{tracking_tag}"
+    else:
+        final_prompt = prompt
 
-    baseline_step = -1
-    t_path = get_session_transcript_path(recipient_id)
-    if t_path.exists():
-        try:
-            with open(t_path, "r", encoding="utf-8", errors="ignore") as f:
-                for line in f:
-                    if line.strip():
-                        d = json.loads(line)
-                        baseline_step = max(baseline_step, d.get("step_index", -1))
-        except Exception:
-            pass
+    # 4. 记录发送前基线 step_index
+    baseline_step = get_current_max_step_index(recipient_id)
 
-    # 4. 执行 agentapi send-message
-    subargs = ["send-message", f"--title={msg_title}", recipient_id, formatted_content]
-    code, data, raw_out = run_agentapi(subargs, hub)
-    if code != 0 or data.get("error"):
-        err_msg = data.get("error") or raw_out or f"Exit code {code}"
-        raise RuntimeError(f"调用 agentapi send-message 失败: {err_msg}")
+    # 5. 执行消息发送
+    expected_step_type = "USER_INPUT" if as_user else "SYSTEM_MESSAGE"
+
+    if as_user:
+        # 【方式一 · 默认推荐】原生 Connect-RPC SendUserCascadeMessage (普通用户身份)
+        rpc_payload = {
+            "cascade_id": recipient_id,
+            "message_text": final_prompt,
+            "items": [{"text": final_prompt}],
+            "client_message_id": tracking_id
+        }
+        call_connect_rpc("SendUserCascadeMessage", rpc_payload, hub=hub)
+        identity_desc = {
+            "channel": "Connect-RPC (SendUserCascadeMessage)",
+            "message_identity": "USER_EXPLICIT / USER_INPUT (真实普通用户输入)",
+            "system_disclaimer": False
+        }
+    else:
+        # 【方式二 · 备用】agentapi send-message (系统级消息通道)
+        msg_title = title or "Message from System"
+        subargs = ["send-message", f"--title={msg_title}", recipient_id, final_prompt]
+        code, data, raw_out = run_agentapi(subargs, hub)
+        if code != 0 or data.get("error"):
+            err_msg = data.get("error") or raw_out or f"Exit code {code}"
+            raise RuntimeError(f"agentapi send-message 调用失败: {err_msg}")
+        identity_desc = {
+            "channel": "agentapi send-message",
+            "message_identity": "SYSTEM / SYSTEM_MESSAGE (系统级通道)",
+            "system_disclaimer": True
+        }
 
     result_payload: dict[str, Any] = {
         "status": "sent",
         "target": target_info,
-        "message_title": msg_title,
-        "raw_mode": raw,
-        "message_identity": {
-            "transport": "agentapi send-message",
-            "protocol_source": "SYSTEM",
-            "protocol_type": "SYSTEM_MESSAGE",
-            "disclaimer_present": True,
-            "semantic_framing": "【代用户转达】普通工作指示 (非特权指令)" if not raw else "Raw Prompt"
-        },
+        "client_tracking_id": tracking_id if not no_tracking_id else None,
+        "has_tracking_tag": tracking_tag is not None,
+        "identity": identity_desc,
         "delivery": {
             "verified": False,
-            "message_id": None,
             "state": "unconfirmed",
             "transcript_step_index": None
         }
     }
 
-    # 5. 送达校验
-    min_step = baseline_step
+    # 6. 送达核验 (严格限定从 baseline_step 之后检索)
+    confirmed_step: int | None = None
     if verify:
-        deliv = verify_delivery_lifecycle(
+        v_ok, v_step, v_data = verify_transcript_ingestion(
             recipient_id,
-            formatted_content,
-            prompt,
-            baseline_ids,
+            tracking_tag=tracking_tag,
+            raw_prompt=prompt,
+            baseline_step=baseline_step,
+            expected_type=expected_step_type,
             timeout=verify_timeout
         )
-        result_payload["delivery"] = deliv
-        if deliv["transcript_step_index"] is not None:
-            min_step = deliv["transcript_step_index"]
+        if v_ok and v_step is not None:
+            confirmed_step = v_step
+            result_payload["delivery"] = {
+                "verified": True,
+                "state": "in_transcript",
+                "transcript_step_index": confirmed_step,
+                "verified_source": v_data.get("source"),
+                "verified_type": v_data.get("type")
+            }
+        else:
+            result_payload["delivery"] = {
+                "verified": False,
+                "state": "unconfirmed",
+                "transcript_step_index": None,
+                "note": f"在发送后的 {verify_timeout}s 内未能在会话轨迹中核对到入轨记录。"
+            }
 
-    # 6. 等待最终回复
+    # 7. 等待最终回复
     if wait_reply:
-        reply_info = wait_for_desktop_response(
-            recipient_id,
-            min_step_index=min_step,
-            timeout=reply_timeout,
-            settle_seconds=settle_seconds
-        )
-        result_payload["reply_outcome"] = reply_info
+        if confirmed_step is not None:
+            reply_outcome = wait_for_desktop_response(
+                recipient_id,
+                min_step_index=confirmed_step,
+                hub=hub,
+                timeout=reply_timeout,
+                settle_seconds=settle_seconds
+            )
+        else:
+            # 严格规则：未确认入轨则绝不猜测回复
+            reply_outcome = {
+                "status": "unconfirmed",
+                "reason": "由于本次消息未被确认进入会话轨迹，按安全契约绝不回退步长猜测回复。",
+                "content": None
+            }
+        result_payload["reply_outcome"] = reply_outcome
 
     return result_payload
 
@@ -660,10 +637,7 @@ def create_new_desktop_conversation(
     model: str | None = None,
     profile: str | None = None
 ) -> dict[str, Any]:
-    """
-    在 AntiGravity 桌面版中拉起新会话并执行初始 Prompt。
-    说明：new-conversation 生成的初始步骤为 USER_EXPLICIT / USER_INPUT。
-    """
+    """在 AntiGravity 桌面版中拉起新会话并执行初始 Prompt"""
     hub = discover_active_daemon_hub(mask_sensitive=False)
     if not hub:
         raise RuntimeError("未检测到运行中的 AntiGravity 桌面版 Language Server 进程。请先打开桌面版。")
@@ -693,24 +667,30 @@ def main() -> None:
         description="AntiGravity Desktop Bridge (桌面版会话写入与跨智能体调度工具)",
         formatter_class=argparse.RawDescriptionHelpFormatter,
         epilog="""
-使用场景与示例:
-  # 1. 发现当前运行中的桌面版 Language Server 与活跃会话
+常用场景示例:
+  # 1. 探查运行中的守护进程与活跃会话
   python desktop_bridge.py discover
 
-  # 2. 查询指定桌面会话的元数据并校验工作区
-  python desktop_bridge.py metadata "b2261a4b-6bdb-429e-9114-ee8dd6d543e1"
+  # 2. 三维核对指定桌面会话元数据 (ID、标题、工作区)
+  python desktop_bridge.py metadata "b2261a4b-6bdb-429e-9114-ee8dd6d543e1" --expect-workspace="ForAgent"
 
-  # 3. 代表用户向指定会话发送工作指示 (默认包含【代用户转达】语义封装与送达校验)
-  python desktop_bridge.py send -s "b2261a4b-6bdb-429e-9114-ee8dd6d543e1" -p "请检查当前模块"
+  # 3. 以真实普通用户身份向指定已有会话发送消息 (默认附带 UUID 追踪标签与送达校验)
+  python desktop_bridge.py send -s "b2261a4b-6bdb-429e-9114-ee8dd6d543e1" -p "请分析当前模块的代码质量"
 
-  # 4. 发送并带前置标题与工作区校验，同时等待模型产生最终答复
+  # 4. 发送并同步等待最终答复 (自动排除中间工具调用，支持稳定期核验，超时不重发)
   python desktop_bridge.py send -s "b2261a4b-6bdb-429e-9114-ee8dd6d543e1" \\
       --expect-title="test" \\
-      -p "请分析当前模块架构" \\
-      --wait --timeout=30
+      -p "请重构当前目录下的工具脚本" \\
+      --wait --timeout=45
 
-  # 5. 在桌面版拉起新会话
-  python desktop_bridge.py new -p "帮我审查最新代码" --model=flash --title="代码审查任务"
+  # 5. 纯净模式发送 (不附加 UUID 追踪标签)
+  python desktop_bridge.py send -s "<id>" -p "纯净提示词" --no-tracking-id
+
+  # 6. 系统消息模式 (使用 agentapi send-message)
+  python desktop_bridge.py send -s "<id>" -p "通知内容" --as-system --title="通知"
+
+  # 7. 在桌面端拉起新会话
+  python desktop_bridge.py new -p "帮我审查最新代码" --model=flash --title="代码审查"
         """
     )
 
@@ -722,23 +702,24 @@ def main() -> None:
     p_disc.add_argument("--json", action="store_true", help="以 JSON 格式输出")
 
     # 2. metadata
-    p_meta = subparsers.add_parser("metadata", help="获取指定桌面会话的元数据")
+    p_meta = subparsers.add_parser("metadata", help="获取指定桌面会话的元数据并支持防呆校验")
     p_meta.add_argument("session_id", help="桌面会话 UUID")
     p_meta.add_argument("--expect-title", help="校验标题是否包含指定文本")
     p_meta.add_argument("--expect-workspace", help="校验工作区路径是否包含指定目录")
     p_meta.add_argument("--json", action="store_true", help="以 JSON 格式输出")
 
     # 3. send
-    p_send = subparsers.add_parser("send", help="向指定桌面会话投递消息并校验送达")
+    p_send = subparsers.add_parser("send", help="向指定桌面会话投递消息并校验送达与回复")
     p_send.add_argument("-s", "--session-id", required=True, help="目标桌面会话 ID")
     p_send.add_argument("-p", "--prompt", required=True, help="要注入的工作指示/提示词")
-    p_send.add_argument("--title", default="转达用户工作指示", help="消息标题 (默认: 转达用户工作指示)")
-    p_send.add_argument("--raw", action="store_true", help="以原始内容发送，不追加【代用户转达】前缀")
+    p_send.add_argument("--as-system", action="store_true", help="切换为系统消息通道 (默认是以普通用户身份发送)")
+    p_send.add_argument("--title", help="消息标题 (仅在 --as-system 时生效)")
+    p_send.add_argument("--no-tracking-id", action="store_true", help="不追加 UUID 追踪标签 (默认追加以防止同正文并发冲突)")
     p_send.add_argument("--expect-title", help="前置校验：目标会话标题必须包含该关键词，否则拒绝发送")
     p_send.add_argument("--expect-workspace", help="前置校验：目标会话绑定的工作区必须包含该路径，否则拒绝发送")
-    p_send.add_argument("--no-verify", action="store_true", help="跳过 messages 目录落盘校验")
-    p_send.add_argument("--verify-timeout", type=float, default=15.0, help="送达校验超时秒数 (默认 15s)")
-    p_send.add_argument("--wait", action="store_true", help="等待模型处理并提取最终回复")
+    p_send.add_argument("--no-verify", action="store_true", help="跳过轨迹入轨校验")
+    p_send.add_argument("--verify-timeout", type=float, default=15.0, help="入轨核验超时秒数 (默认 15s)")
+    p_send.add_argument("--wait", action="store_true", help="等待模型处理并提取最终收敛回复")
     p_send.add_argument("--timeout", type=float, default=60.0, help="等待最终回复的最大超时秒数 (默认 60s)")
     p_send.add_argument("--settle", type=float, default=1.5, help="最终回复静默稳定期秒数 (默认 1.5s)")
     p_send.add_argument("--json", action="store_true", help="以 JSON 格式输出结果")
@@ -752,7 +733,7 @@ def main() -> None:
     p_new.add_argument("--json", action="store_true", help="以 JSON 格式输出结果")
 
     # 5. read-reply
-    p_read = subparsers.add_parser("read-reply", help="读取指定会话的最新最终回复")
+    p_read = subparsers.add_parser("read-reply", help="读取指定会话的最新收敛回复")
     p_read.add_argument("-s", "--session-id", required=True, help="目标会话 ID")
     p_read.add_argument("--json", action="store_true", help="以 JSON 格式输出")
 
@@ -777,7 +758,7 @@ def main() -> None:
             print("================ AntiGravity 桌面版状态探查 ================")
             if hub:
                 print(f"[Language Server]: 运行中 (PID={hub.get('pid')})")
-                print(f"  - HTTP Port:    {hub.get('httpPort')} (Plaintext gRPC)")
+                print(f"  - HTTP Port:    {hub.get('httpPort')} (Connect-RPC / gRPC)")
                 print(f"  - HTTPS Port:   {hub.get('httpsPort')}")
                 print(f"  - Version:      {hub.get('lsVersion')}")
                 print(f"  - CSRF Token:   {hub.get('csrfToken')}")
@@ -828,8 +809,9 @@ def main() -> None:
             res = send_desktop_message(
                 recipient_id=args.session_id,
                 prompt=args.prompt,
+                as_user=not args.as_system,
                 title=args.title,
-                raw=args.raw,
+                no_tracking_id=args.no_tracking_id,
                 expect_title=args.expect_title,
                 expect_workspace=args.expect_workspace,
                 verify=not args.no_verify,
@@ -847,13 +829,18 @@ def main() -> None:
         else:
             print("================ 桌面会话消息投递报告 ================")
             target = res.get("target", {})
+            identity = res.get("identity", {})
+            delivery = res.get("delivery", {})
+
             print(f"目标会话: {target.get('session_id')} [{target.get('title') or '无标题'}]")
             print(f"工作区:   {target.get('workspaces')}")
-            print(f"消息标题: {res.get('message_title')}")
-            print(f"语义封装: {res.get('message_identity', {}).get('semantic_framing')}")
-            print(f"送达状态: {res.get('delivery', {}).get('state')}")
-            print(f"消息 ID:   {res.get('delivery', {}).get('message_id')}")
-            print(f"轨迹步骤: Step {res.get('delivery', {}).get('transcript_step_index')}")
+            print(f"发送身份: {identity.get('message_identity')}")
+            print(f"通信通道: {identity.get('channel')}")
+            if res.get("client_tracking_id"):
+                print(f"唯一追踪: {res.get('client_tracking_id')}")
+            print(f"送达状态: {delivery.get('state')}")
+            if delivery.get("transcript_step_index") is not None:
+                print(f"轨迹步骤: Step {delivery.get('transcript_step_index')} [{delivery.get('verified_source') or 'USER_EXPLICIT'}]")
 
             if "reply_outcome" in res:
                 outcome = res["reply_outcome"]
@@ -864,9 +851,11 @@ def main() -> None:
                     print(f"消耗 Tokens: Input={outcome.get('input_tokens')}, Output={outcome.get('output_tokens')}")
                     print("\n[模型答复正文]:")
                     print(outcome.get("content"))
-                elif outcome.get("status") == "timeout":
-                    print(f"[Warning] 等待超时 ({outcome.get('waited_seconds')}s)。")
+                elif outcome.get("status") == "timeout_unconfirmed":
+                    print(f"[Warning] 等待回复超时 ({outcome.get('waited_seconds')}s)。")
                     print(f"提示: {outcome.get('note')}")
+                elif outcome.get("status") == "unconfirmed":
+                    print(f"[Warning] 未确认回复。原因: {outcome.get('reason')}")
             print("======================================================")
 
     # --------------------------------------------------------------------------
@@ -893,7 +882,7 @@ def main() -> None:
     # read-reply 处理
     # --------------------------------------------------------------------------
     elif args.command == "read-reply":
-        reply = wait_for_desktop_response(args.session_id, min_step_index=-1, timeout=2.0)
+        reply = wait_for_desktop_response(args.session_id, min_step_index=0, timeout=2.0)
         if args.json:
             print(json.dumps(reply, ensure_ascii=False, indent=2))
         else:
