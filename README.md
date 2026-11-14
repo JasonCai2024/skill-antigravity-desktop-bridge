@@ -8,10 +8,13 @@
 ## 核心特性
 
 - 🔌 **官方原生 RPC 通道**：基于桌面版后台守护进程 `language_server.exe` 提供的官方 `agentapi` 接口，无视前台窗口遮挡、无视焦点争抢、零界面侵入；
-- 🛡️ **前置存在性防呆（Pre-validation）**：在发送前主动调用 `get-conversation-metadata` 进行校验，遇不存在的会话 ID 立即中止并抛出针对性异常，从根源上杜绝垃圾落盘；
-- 📦 **队列流转级真送达校验**：监控 `messages/undelivered/` 队列与 `messages/<msgid>.json` 落盘，精准区分“已入队等待消费”与“已由会话接收并标记已读”；
-- ⚡ **原生多模型新建会话**：通过 `new-conversation` 在桌面端一键创建新会话，原生支持指定模型（`flash_lite` / `flash` / `pro` 等）与自定义标题；
-- 🔄 **会话定位器协同**：与工作区已有技能 `skill-antigravity-session-locator` 深度联动，先通过定位器按标题/工作区找到桌面端会话 ID，再通过本技能进行无缝消息派发与回复提取。
+- 🛡️ **前置多维目标核验（Target Verification）**：在发送前主动调用 `get-conversation-metadata` 和注解校验会话 ID、标题及工作区路径，提供 `--expect-title` 与 `--expect-workspace` 强防呆机制，遇错误或不匹配立即阻断；
+- 🏷️ **语意委托封装与身份真实性（Delegation Framing）**：
+  - 明确底层事实：`agentapi send-message` 接口由语言服务硬编码记录为 `SYSTEM_MESSAGE` / `source: "SYSTEM"`，无法伪造为普通用户 `USER_EXPLICIT` 输入框输入；
+  - 默认对转达内容附加 `【代用户转达】` 语义封装与普通工作指令边界约束，标题默认为 `转达用户工作指示`，防止接收端误将其当成高权限系统特权指令；
+- 📦 **并发安全的内容绑定送达校验**：监控 `messages/` 目录的新增文件并精确核对消息内容，彻底避免并发场景下的消息 ID 误认；细分 `queued_undelivered` -> `delivered_to_session` -> `consumed_and_read` -> `in_transcript` 四阶段流转；
+- 🎯 **鲁棒的最终回复提取与防重发**：自动跳过包含 `tool_calls` 的中间步骤，结合静默稳定期（Settle check）提取真正的收敛答复；等待超时如实告警，**严格不执行自动重发**；
+- 🔒 **敏感凭据脱敏防护**：自动对后台 CSRF 鉴权令牌进行脱敏显示，杜绝日志泄露。
 
 ---
 
@@ -21,10 +24,10 @@
 | :--- | :--- | :--- |
 | **目标环境** | AntiGravity 桌面版 (Electron) | AntiGravity 命令行版 (`agy.exe` 在终端中) |
 | **通信机制** | 后台常驻 `language_server.exe` gRPC/HTTP | Win32 终端模拟器窗口激活 + 剪贴板粘贴 |
-| **发送身份** | 系统级高优先级（`sender: "system"`） | 模拟人类用户键盘输入（`USER_INPUT`） |
-| **输入框清屏** | 无需清屏（直接落盘队列） | 必需（Bubbletea `Ctrl+A/K/U/Esc` 协议级清空） |
-| **送达校验** | 监听 `messages/` 目录与 `read.json` 消费流转 | 监听 `transcript.jsonl` 中 `USER_INPUT` 轮次递增 |
-| **新会话能力** | 原生 `new-conversation`（支持指定模型/标题） | 启动新终端进程或 `agy -p` 无头模式 |
+| **消息底层身份** | 协议级系统消息（`type: SYSTEM_MESSAGE`） | 模拟人类键盘输入（`type: USER_INPUT`） |
+| **工作指令属性** | 采用“代用户转达”语意封装约束为普通工作指令 | 天然呈现为普通用户输入 |
+| **并发归属校验** | 按消息内容精确核验落盘文件与 transcript step | 监听 `transcript.jsonl` 中 `USER_INPUT` 轮次递增 |
+| **新会话能力** | 原生 `new-conversation`（初始步骤为 `USER_EXPLICIT`） | 启动新终端进程或 `agy -p` 无头模式 |
 
 ---
 
@@ -35,18 +38,18 @@
 python scripts/desktop_bridge.py discover
 ```
 
-### 2. 查看会话元数据
+### 2. 查看会话元数据与前置核验
 ```bash
-python scripts/desktop_bridge.py metadata "3ebb4c0f-3f08-4166-ba9a-c0f49a948fa6"
+python scripts/desktop_bridge.py metadata "b2261a4b-6bdb-429e-9114-ee8dd6d543e1" --expect-title="test" --expect-workspace="ForAgent"
 ```
 
-### 3. 向桌面版会话发送提示词
+### 3. 代表用户向桌面版会话发送工作指示
 ```bash
-# 异步发送（确认写入消息队列即返回）
-python scripts/desktop_bridge.py send -s "3ebb4c0f-3f08-4166-ba9a-c0f49a948fa6" -p "请复核最新修改"
+# 异步发送（默认带【代用户转达】语义封装与送达校验）
+python scripts/desktop_bridge.py send -s "<conversation_id>" -p "请复核最新修改" --expect-workspace="ForAgent"
 
-# 同步等待（等待桌面端智能体完成回复）
-python scripts/desktop_bridge.py send -s "3ebb4c0f-3f08-4166-ba9a-c0f49a948fa6" -p "生成单元测试" --wait
+# 同步等待最终答复（排除中间工具调用，超时不重发）
+python scripts/desktop_bridge.py send -s "<conversation_id>" -p "生成单元测试" --wait --timeout=60
 ```
 
 ### 4. 在桌面版一键开辟新会话
@@ -54,15 +57,7 @@ python scripts/desktop_bridge.py send -s "3ebb4c0f-3f08-4166-ba9a-c0f49a948fa6" 
 python scripts/desktop_bridge.py new -p "分析当前代码库性能瓶颈" --model=flash --title="性能分析专项"
 ```
 
-### 5. 读取会话最新回复
+### 5. 读取会话最新收敛答复
 ```bash
-python scripts/desktop_bridge.py read-reply -s "3ebb4c0f-3f08-4166-ba9a-c0f49a948fa6"
+python scripts/desktop_bridge.py read-reply -s "<conversation_id>"
 ```
-
----
-
-## 退出状态码说明
-
-- **0**：执行成功并完成预期校验
-- **1**：参数错误、会话不存在或桌面端守护进程未运行
-- **2**：送达校验失败（未在规定时间内检测到消息文件落盘）

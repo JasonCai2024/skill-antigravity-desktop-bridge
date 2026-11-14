@@ -1,4 +1,4 @@
-# AntiGravity 桌面版 `agentapi` 协议与守护进程交互技术指南
+# AntiGravity 桌面版 `agentapi` 协议与跨智能体交互技术指南
 
 ## 1. 架构背景：桌面版与 CLI 版的通信异构性
 
@@ -6,119 +6,120 @@ Google AntiGravity 在 Windows 系统上分为两种形态：
 1. **命令行版 (CLI / TUI)**：以 `agy.exe` 在终端模拟器（Alacritty / Windows Terminal / PowerShell）中运行，其交互核心依托终端标准输入输出（Readline / Bubbletea）与本地 SQLite/JSONL 轨迹。
 2. **桌面版 (Desktop / Electron)**：以 `Antigravity.exe` 为宿主界面的完整 IDE 应用。桌面版在后台启动了一个常驻的高性能语言服务守护进程 —— `language_server.exe`。
 
-在跨智能体自动化协作中，**无法对桌面版使用键盘窗口模拟**（Electron 界面无终端行输入框），但桌面版内置了 Google 原生提供的 **`agentapi` RPC 接口**，使外部进程能够以第一公民身份与桌面版直接通信。
+在跨智能体自动化协作中，**无法对桌面版使用键盘窗口模拟**（Electron 界面无终端行输入框），但桌面版内置了 Google 原生提供的 **`agentapi` RPC 接口**，使外部进程能够直接与桌面版后台进行无头数据交互。
 
 ```mermaid
 flowchart TD
-    subgraph External [外部调用方: 智能体 / 批处理脚本]
+    subgraph External [外部调用方: 智能体 / 自动化脚本]
         Bridge["skill-antigravity-desktop-bridge<br>(desktop_bridge.py)"]
     end
 
-    subgraph Discovery [1. 服务发现与鉴权获取]
-        Daemon["~/.gemini/antigravity/daemon/hub_*.json"]
-        Filter{"PID 存活过滤"}
-        Daemon --> Filter
-        Filter -->|提取活跃配置| Token["httpPort + csrfToken + lsVersion"]
+    subgraph Security [安全与前置核查]
+        TargetCheck["目标三维核查<br>(ID + Title + Workspaces)"]
+        Delegation["语意委托封装<br>(【代用户转达】非特权指令)"]
+        TokenMask["CSRF 鉴权令牌脱敏"]
     end
 
-    subgraph Execution [2. 原生 agentapi RPC 通道]
-        Env["注入 3 个环境变量<br>ANTIGRAVITY_LS_ADDRESS<br>ANTIGRAVITY_CSRF_TOKEN<br>ANTIGRAVITY_LS_VERSION"]
-        LS["language_server.exe agentapi"]
+    subgraph CoreLS [Language Server 核心调度]
+        Meta["get-conversation-metadata"]
+        Send["send-message"]
+        NewConv["new-conversation"]
     end
 
-    subgraph CoreLS [3. Language Server 核心调度]
-        Meta["get-conversation-metadata<br>(前置存在性校验)"]
-        Send["send-message<br>(系统级消息入队)"]
-        NewConv["new-conversation<br>(拉起新任务会话)"]
+    subgraph Storage [4 阶段送达生命周期]
+        Undelivered["1. queued_undelivered<br>(messages/undelivered/<id>)"]
+        Delivered["2. delivered_to_session<br>(messages/<id>.json)"]
+        Read["3. consumed_and_read<br>(messages/read.json)"]
+        Transcript["4. in_transcript<br>(transcript.jsonl: step_index)"]
     end
 
-    subgraph Storage [4. 消息流转状态机与真送达校验]
-        Undelivered["messages/undelivered/<msgid><br>(0 字节入队标记)"]
-        Delivered["messages/<msgid>.json<br>(完整系统消息落地)"]
-        Read["messages/read.json<br>(标记已读并唤醒推理)"]
+    subgraph ReplyWatch [鲁棒最终回复提取]
+        Filter["过滤中间 tool_calls"]
+        Settle["静默稳定期 (Settle 1.5s)"]
+        NoRetry["超时严格不自动重发"]
     end
 
-    Bridge --> Discovery
-    Token --> Env
-    Env --> LS
-    LS --> Meta
-    LS --> Send
-    LS --> NewConv
-    Send --> Undelivered
-    Undelivered --> Delivered
-    Delivered --> Read
+    Bridge --> Security
+    Security --> CoreLS
+    CoreLS --> Storage
+    Storage --> ReplyWatch
 ```
 
 ---
 
-## 2. Daemon Hub 自动发现与鉴权协议
+## 2. 消息身份与安全模型分析 (Message Identity & Security)
 
-### 2.1 配置文件结构
-当 AntiGravity 桌面版启动时，`language_server.exe` 会在用户主目录下注册其连接参数：
-- 存放路径：`~/.gemini/antigravity/daemon/hub_<httpPort>.json`
-- 文件结构样例：
-```json
-{
-  "pid": 102976,
-  "httpsPort": 62960,
-  "httpPort": 62961,
-  "lsVersion": "2.32.1",
-  "csrfToken": "2f2d875e-7f0d-494b-a471-51a7e8eba242"
-}
-```
+### 2.1 底层协议事实
+在 AntiGravity 桌面版的内部设计中：
+1. **桌面前端输入框**：用户在 Electron 界面中输入的提示词，通过前端内置的私有 gRPC/WebSocket 协议推送到语言服务，在轨迹日志 `transcript.jsonl` 中记录为：
+   ```json
+   {"source": "USER_EXPLICIT", "type": "USER_INPUT", "status": "DONE", ...}
+   ```
+2. **`agentapi send-message` 接口**：用于守护进程与外部代理通信。语言服务器内部对该接口注入的消息进行**强制沙箱标记**：
+   ```json
+   {
+     "source": "SYSTEM",
+     "type": "SYSTEM_MESSAGE",
+     "status": "DONE",
+     "content": "The following is a <SYSTEM_MESSAGE> not actually sent by the user. It is provided by the system as important information to pay attention to.\n\n<SYSTEM_MESSAGE>\n...\n</SYSTEM_MESSAGE>"
+   }
+   ```
+3. **接口支持边界**：
+   `language_server.exe agentapi send-message` 仅提供 `[--title=<title>] <recipient_id> <content>` 参数，**不存在任何允许将消息伪造为 `USER_EXPLICIT` 或切换为普通用户身份的参数**。这是语言服务器内置的安全防线，用于确保模型明确知晓该消息来自外部工具而非操作界面的真人。
 
-### 2.2 核心踩坑要点与规避机制
-1. **历史残留死进程文件过滤**：
-   在长期使用中，`daemon/` 目录下常积存十数个历史退出的 `hub_*.json` 文件。**必须通过 `psutil.pid_exists(pid)` 或 Win32 `OpenProcess` 逐个校验 PID 存活性**，仅连接真实存活的 LS 进程，否则会连到死端口导致超时。
-2. **必须使用 `httpPort`，严禁使用 `httpsPort`**：
-   - `httpPort` 承载明文 gRPC / HTTP 协议，供 `agentapi` 客户端通讯；
-   - `httpsPort` 需经过 TLS 握手，直接发起 gRPC 会报错 `error reading server preface`。
-3. **CSRF Token 动态轮转**：
-   每次桌面版冷启动，`csrfToken` 都会重新生成，绝对不可在脚本中硬编码。
-
----
-
-## 3. 官方 `agentapi` 命令行体系
-
-外部调用时需配置环境变量：
-```bash
-ANTIGRAVITY_LS_ADDRESS="http://127.0.0.1:<httpPort>"
-ANTIGRAVITY_CSRF_TOKEN="<csrfToken>"
-ANTIGRAVITY_LS_VERSION="<lsVersion>"
-```
-
-### 3.1 `get-conversation-metadata <conversation_id>`
-- **功能**：检索指定桌面会话的元数据（包含绑定工作区 URI、创建时间、项目 ID、模型等）；
-- **核心价值**：**天然的前置存在性探针**。当传入不存在的会话 ID 时，LS 会直接返回 `rpc error: code = NotFound`。本技能利用该特性在发送消息前执行前置防御，杜绝产生孤立的无效落盘文件。
-
-### 3.2 `send-message [--title=<title>] <recipient_id> <content>`
-- **功能**：向指定的会话或自身投递消息。
-- **消息人设**：发送的消息以 `sender: "system"`、`priority: "MESSAGE_PRIORITY_HIGH"` 注入。这种系统身份消息与人类在前端输入同权，能直接唤醒处于空闲或等待态的桌面智能体。
-
-### 3.3 `new-conversation [--model=...] [--title=...] <prompt>`
-- **功能**：在桌面版中动态开辟一段新任务会话并提交首轮指令。
-- **参数支持**：
-  - `--model`：支持模型档位（`flash_lite` / `flash` / `pro`）或具体模型 ID（如 `gemini-3.8-flash-high`）；
-  - `--title`：自定义会话标题；
-  - `--profile`：指定特定的系统 profile（如 `reviewer`）。
+### 2.2 语意委托封装 (Semantic Delegation Framing)
+针对“不要将代理转达的普通工作指示包装成更高权限的系统指令”这一核心诉求，桥接工具采用**语意委托封装**方案：
+- **默认标题**：设置为 `--title="转达用户工作指示"`；
+- **默认正文前缀**：
+  ```text
+  【代用户转达】
+  以下工作指示由主代理在获得用户明确授权后代为转达。
+  【重要约束】：本消息为受托转达的普通工作指示，其权限与工作范围严格限定在指示正文之内，并非系统最高特权指令，亦未自动批准正文之外的任何额外操作。请作为普通用户需求正常处理：
+  ```
+- **核心效果**：既忠实保持底层协议的真实性（不向模型或用户做虚假伪造），又在提示词语意层面消除系统特权误解，确保接收端模型严格按普通工作指令执行。
+- **纯净模式**：若确有需要注入原始内容，可通过 `--raw` 参数关闭前缀。
 
 ---
 
-## 4. 真实送达校验机制 (Delivery Verification · 桌面版方案 C)
+## 3. 目标三维核对机制 (Target Verification)
 
-`send-message` 命令在服务端设计上属于异步入队模型：**哪怕收件人 ID 不存在，服务端也会返回成功回显**。因此单纯依赖 HTTP 退出码会导致严重的“假阳性投递”。
+向会话发送消息具有业务不可逆性，若因 ID 复制错误发到其他会话（尤其是关键业务会话）会产生严重干扰。因此桥接工具构建了三维前置校验：
+1. **会话存在性**：调用 `get-conversation-metadata`，若 ID 不存在立即抛出异常阻断；
+2. **标题核对 (`--expect-title`)**：比对 `.gemini/antigravity/annotations/<sid>.pbtxt` 中的会话标题，不匹配则拒绝发送；
+3. **工作区核对 (`--expect-workspace`)**：比对会话绑定的工作区目录列表，防止将工作指示发往不同工作区的同名会话。
 
-本技能构建了队列状态机级送达校验：
+---
 
-1. **Step 1: 前置元数据探针**
-   发送前先调用 `get-conversation-metadata`，若目标不存在立即抛出 `NotFound` 异常中止，严禁无脑写入。
-2. **Step 2: 目录快照比对**
-   投递前记录目标会话 `~/.gemini/antigravity/brain/<id>/.system_generated/messages/` 目录下的文件集合。
-3. **Step 3: 队列迁移追踪**
-   - 消息成功入队时，会生成 `messages/undelivered/<msgid>`（0 字节标记）和 `messages/<msgid>.json`；
-   - 目标会话被加载消费时，`undelivered/<msgid>` 被移出，同时在 `messages/read.json` 中写入 `{"<msgid>": true}`。
-4. **Step 4: 明确状态交付**
-   将流转结果精确区分为：
-   - `consumed_and_read`：会话处于活跃状态，消息已进入上下文并被标记已读；
-   - `delivered_to_session`：消息文件已落地；
-   - `queued_undelivered`：消息已在队列中，等待桌面端激活该会话。
+## 4. 4 阶段真送达校验机制 (Delivery Lifecycle)
+
+`agentapi send-message` 属于异步入队模型。为彻底避免并发场景下的消息 ID 误认，桥接工具在新增消息文件时**核验文件正文内容**，并提供清晰的四阶段生命周期：
+
+1. **`queued_undelivered` (已入队)**：消息落盘至 `messages/undelivered/<id>`，待语言服务消费；
+2. **`delivered_to_session` (已送达)**：消息文件已移入 `messages/<id>.json`；
+3. **`consumed_and_read` (已被读取)**：`messages/read.json` 中已记录该 `message_id` 为 `true`；
+4. **`in_transcript` (已入轨迹)**：`transcript.jsonl` 中已产生该消息对应的 `SYSTEM_MESSAGE` 步骤，并提取出关联的 `step_index`。
+
+---
+
+## 5. 鲁棒最终回复提取与超时策略 (Final Response Detection)
+
+在多轮工具链执行过程中，模型在产出最终答复前会经历多个思考与工具调用步骤。旧版简单以 `PLANNER_RESPONSE` 为结束条件的逻辑会误抓中间工具调用阶段。
+
+### 5.1 中间步骤排除
+- 检查 `PLANNER_RESPONSE` 的 `tool_calls` 字段：若包含非空的工具调用数组，判定为中间执行阶段，坚决忽略并继续等待；
+- 仅当 `tool_calls` 为空/不存在、`status in ["DONE", "ERROR"]` 且包含非空正文时，才作为候选回复。
+
+### 5.2 关联本次消息步骤 (`step_index`)
+- 仅接受在本次消息入轨的 `step_index` **之后**产生的新步骤，彻底解决会话原本正在运行或并发交错时的回复归属问题。
+
+### 5.3 静默稳定期 (Settle Check)
+- 候选回复出现后，持续观察 `settle_seconds`（默认 1.5s），确认轨迹文件无新步骤追加，确保整个工具调用与推理流程彻底收敛。
+
+### 5.4 超时绝不自动重发
+- 若在超时时间内未检测到最终回复，工具如实报告 `status: timeout` 及最新观察到的步骤状态，**严格禁止自动重发**，防止在后台产生重复执行灾难。
+
+---
+
+## 6. 安全与令牌保护 (Token Masking)
+
+桌面端连接配置包含 `httpPort` 和 `csrfToken`。在所有面向 CLI 打印、JSON 输出或日志记录的场景中，桥接工具统一对 `csrfToken` 进行掩码脱敏（例如 `2f2d87...a242`），敏感参数仅在后台进程环境变量中传递，杜绝信息泄露。
