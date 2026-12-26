@@ -65,13 +65,22 @@ python "E:\BaiduSyncdisk\WorkSpace\ForAgent\SKILLS-编程基础\skill-antigravit
 
 #### (1) 默认发送（普通用户身份 + UUID 唯一追踪 + 入轨校验）
 ```powershell
-python "E:\BaiduSyncdisk\WorkSpace\ForAgent\SKILLS-编程基础\skill-antigravity-desktop-bridge\scripts\desktop_bridge.py" send \
-  -s "<conversation_id>" \
-  -p "请分析当前模块的代码质量" \
+python "E:\BaiduSyncdisk\WorkSpace\ForAgent\SKILLS-编程基础\skill-antigravity-desktop-bridge\scripts\desktop_bridge.py" send `
+  -s "<conversation_id>" `
+  -p "请分析当前模块的代码质量" `
   --expect-workspace="ForAgent"
 ```
 
-#### (2) 发送并等待模型产出最终回复 (`--wait`)
+#### (2) 长篇复杂任务指令投递（推荐：文件模式 `--prompt-file` 或 `-p @filepath`）
+针对多行、包含引号或格式复杂的长篇工作指示，推荐先将指示写入临时文件，避免命令行转义错误：
+```powershell
+python "E:\BaiduSyncdisk\WorkSpace\ForAgent\SKILLS-编程基础\skill-antigravity-desktop-bridge\scripts\desktop_bridge.py" send `
+  -s "<conversation_id>" `
+  --prompt-file="temp_task_prompt.md" `
+  --expect-workspace="数据标注"
+```
+
+#### (3) 发送并等待模型产出最终回复 (`--wait`)
 ```powershell
 python "E:\BaiduSyncdisk\WorkSpace\ForAgent\SKILLS-编程基础\skill-antigravity-desktop-bridge\scripts\desktop_bridge.py" send \
   -s "<conversation_id>" \

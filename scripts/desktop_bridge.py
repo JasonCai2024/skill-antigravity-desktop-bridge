@@ -29,6 +29,7 @@ import subprocess
 import sys
 import time
 import urllib.error
+import urllib.parse
 import urllib.request
 import uuid
 from pathlib import Path
@@ -231,6 +232,25 @@ def get_conversation_metadata(conversation_id: str, hub: dict[str, Any] | None =
     return meta
 
 
+def _workspace_variants(value: str) -> set[str]:
+    """
+    生成工作区路径的等价形态集合。
+
+    背景：会话工作区在底层 SQLite 中以 URL 编码形态存储（如
+    `e:/.../%E7%A4%BE%E4%BA%A4%E5%AA%92%E4%BD%93`），而调用方（台账 / 人工输入）
+    往往使用明文中文（如 `e:/.../社交媒体`）。历史实现直接做裸子串比对，
+    导致中文工作区 100% 被误拦。此处对两侧同时生成「原始形态」与
+    「URL 解码形态」两种写法，使明文与编码两种入参都能正确命中，
+    与 skill-antigravity-session-locator 的解码匹配规则保持一致。
+    """
+    variants: set[str] = set()
+    for raw in (value, urllib.parse.unquote(value)):
+        raw = raw.strip()
+        if raw:
+            variants.add(os.path.normpath(raw).lower())
+    return variants
+
+
 def verify_target_session(
     session_id: str,
     expect_title: str | None = None,
@@ -262,8 +282,14 @@ def verify_target_session(
             )
 
     if expect_workspace:
-        norm_expect = os.path.normpath(expect_workspace).lower()
-        matched_ws = any(norm_expect in os.path.normpath(w).lower() for w in workspaces)
+        # 两侧均展开为「原始形态 + URL 解码形态」后再比对，
+        # 避免明文中文工作区与底层 URL 编码形态互相误判。
+        # 判定方向保持不变：期望路径必须是实际工作区的子路径（不得反向放宽）。
+        expect_variants = _workspace_variants(expect_workspace)
+        actual_variants: set[str] = set()
+        for w in workspaces:
+            actual_variants |= _workspace_variants(w)
+        matched_ws = any(ev in av for ev in expect_variants for av in actual_variants)
         if not matched_ws:
             raise ValueError(
                 f"【目标核查失败 · 工作区不匹配】期望工作区包含 '{expect_workspace}'，但目标会话绑定的工作区为: {workspaces}。已阻断发送！"
@@ -711,7 +737,8 @@ def main() -> None:
     # 3. send
     p_send = subparsers.add_parser("send", help="向指定桌面会话投递消息并校验送达与回复")
     p_send.add_argument("-s", "--session-id", required=True, help="目标桌面会话 ID")
-    p_send.add_argument("-p", "--prompt", required=True, help="要注入的工作指示/提示词")
+    p_send.add_argument("-p", "--prompt", help="要注入的工作指示/提示词（支持直接传入文本，或传入 @filepath 从文件读取）")
+    p_send.add_argument("--prompt-file", help="从指定的文本文件读取提示词（适用于长篇任务指令）")
     p_send.add_argument("--as-system", action="store_true", help="切换为系统消息通道 (默认是以普通用户身份发送)")
     p_send.add_argument("--title", help="消息标题 (仅在 --as-system 时生效)")
     p_send.add_argument("--no-tracking-id", action="store_true", help="不追加 UUID 追踪标签 (默认追加以防止同正文并发冲突)")
@@ -726,7 +753,8 @@ def main() -> None:
 
     # 4. new
     p_new = subparsers.add_parser("new", help="在 AntiGravity 桌面版拉起新会话")
-    p_new.add_argument("-p", "--prompt", required=True, help="初始提示词")
+    p_new.add_argument("-p", "--prompt", help="初始提示词（支持直接传入文本，或传入 @filepath 从文件读取）")
+    p_new.add_argument("--prompt-file", help="从指定的文本文件读取初始提示词")
     p_new.add_argument("--title", help="会话标题")
     p_new.add_argument("--model", help="指定模型档位 (flash_lite / flash / pro) 或具体 model_id")
     p_new.add_argument("--profile", help="指定 profile")
@@ -805,10 +833,30 @@ def main() -> None:
     # send 处理
     # --------------------------------------------------------------------------
     elif args.command == "send":
+        prompt_content = args.prompt
+        if args.prompt_file:
+            try:
+                with open(args.prompt_file, "r", encoding="utf-8") as f:
+                    prompt_content = f.read()
+            except Exception as e:
+                print(f"[Error] 读取提示词文件失败: {e}", file=sys.stderr)
+                sys.exit(1)
+        elif prompt_content and prompt_content.startswith("@"):
+            try:
+                with open(prompt_content[1:], "r", encoding="utf-8") as f:
+                    prompt_content = f.read()
+            except Exception as e:
+                print(f"[Error] 读取提示词文件失败: {e}", file=sys.stderr)
+                sys.exit(1)
+
+        if not prompt_content:
+            print("[Error] 必须通过 -p 或 --prompt-file 提供提示词正文", file=sys.stderr)
+            sys.exit(1)
+
         try:
             res = send_desktop_message(
                 recipient_id=args.session_id,
-                prompt=args.prompt,
+                prompt=prompt_content,
                 as_user=not args.as_system,
                 title=args.title,
                 no_tracking_id=args.no_tracking_id,
@@ -862,9 +910,29 @@ def main() -> None:
     # new 处理
     # --------------------------------------------------------------------------
     elif args.command == "new":
+        prompt_content = args.prompt
+        if args.prompt_file:
+            try:
+                with open(args.prompt_file, "r", encoding="utf-8") as f:
+                    prompt_content = f.read()
+            except Exception as e:
+                print(f"[Error] 读取提示词文件失败: {e}", file=sys.stderr)
+                sys.exit(1)
+        elif prompt_content and prompt_content.startswith("@"):
+            try:
+                with open(prompt_content[1:], "r", encoding="utf-8") as f:
+                    prompt_content = f.read()
+            except Exception as e:
+                print(f"[Error] 读取提示词文件失败: {e}", file=sys.stderr)
+                sys.exit(1)
+
+        if not prompt_content:
+            print("[Error] 必须通过 -p 或 --prompt-file 提供提示词正文", file=sys.stderr)
+            sys.exit(1)
+
         try:
             res = create_new_desktop_conversation(
-                prompt=args.prompt,
+                prompt=prompt_content,
                 title=args.title,
                 model=args.model,
                 profile=args.profile
